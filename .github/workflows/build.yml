@@ -5,7 +5,7 @@
 # v nem zkusebni video (test.sh), porovna verze balicku s poslednim vydanym a vyda ho jen pri rozdilu. Push do main
 # a rucni spusteni s force vydaji vzdy.
 # Tagy:
-# - <verze>-<revize>-<YYYYMMDD> - neprepisuje se, projekty pinuji tenhle
+# - <verze>-<revize>-<YYYYMMDD>[-<poradi>] - neprepisuje se (druhe vydani tehoz dne ma -2), projekty pinuji tenhle
 # - <verze>-<revize> a <minor> - plovouci, vzdy posledni vydany
 # - candidate - posledni postaveny kandidat, i nevydany (label base.digest = nad cim se naposledy stavelo)
 # Verzi ffmpegu urcuje Alpine, bump = ALPINE_VERSION. Zmena, ktera muze rozbit volajici, = zvysit REVISION.
@@ -104,7 +104,7 @@ jobs:
           version=$(docker run --rm "$CANDIDATE" ffmpeg -version | sed -n '1s/^ffmpeg version \([0-9.]*\).*/\1/p')
           [ -n "$version" ] || { echo "::error::verze ffmpegu nejde zjistit"; exit 1; }
           image="$REPO:$version-$REVISION"
-          { echo "image=$image"; echo "minor=$(cut -d. -f1,2 <<< "$version")"; echo "tag=$image-$(date -u +%Y%m%d)"; } >> "$GITHUB_OUTPUT"
+          { echo "image=$image"; echo "minor=$(cut -d. -f1,2 <<< "$version")"; } >> "$GITHUB_OUTPUT"
           content() { docker pull -q "$1" > /dev/null; docker run --rm "$1" apk list -I 2> /dev/null | cut -d' ' -f1 | sort; }
           content "$CANDIDATE" > candidate.txt
           # Jen chybejici tag = prvni vydani; jinou chybu stazeni (vypadek, limit) nebrat jako zmenu
@@ -123,15 +123,22 @@ jobs:
           else
             echo "Kandidat ma stejny obsah jako $image - nevydano" >> "$GITHUB_STEP_SUMMARY"
           fi
-      # Vydani = tagy na kandidata (stejny digest). Datovy tag se neprepisuje, druhe vydani v jeden den se preskoci.
+      # Vydani = tagy na kandidata (stejny digest). Datovy tag se neprepisuje, dalsi vydani tehoz dne ma poradi.
       - if: steps.compare.outputs.publish == '1'
         env:
-          TAG: ${{ steps.compare.outputs.tag }}
+          IMAGE: ${{ steps.compare.outputs.image }}
         run: |
-          if docker manifest inspect "$TAG" > /dev/null 2>&1; then
-            echo "::warning::$TAG uz existuje, datove tagy se neprepisuji - nevydano"
-            exit 0
-          fi
-          docker buildx imagetools create -t "$TAG" -t "${{ steps.compare.outputs.image }}" \
+          set -euo pipefail
+          day=$(date -u +%Y%m%d) date=$day n=1
+          while :; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPO/tags/${IMAGE#*:}-$date")
+            case $code in
+              404) break ;;
+              200) n=$((n + 1)); date="$day-$n" ;;
+              *) echo "::error::Docker Hub: $IMAGE-$date HTTP $code"; exit 1 ;;
+            esac
+          done
+          TAG="$IMAGE-$date"
+          docker buildx imagetools create -t "$TAG" -t "$IMAGE" \
             -t "$REPO:${{ steps.compare.outputs.minor }}" "$CANDIDATE"
           echo "Vydano: $TAG" >> "$GITHUB_STEP_SUMMARY"
