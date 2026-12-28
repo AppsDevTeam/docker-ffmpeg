@@ -1,0 +1,137 @@
+# Build a push appsdevteam/ffmpeg:<verze ffmpegu>-<revize> na Docker Hub (amd64 + arm64).
+#
+# Novy datovy tag jen pri zmene obsahu (navazuje na nej automaticke nasazeni). Denni beh nejdriv zkontroluje, jestli
+# ma Alpine novy image nebo balicky k aktualizaci v poslednim vydanem image. Kdyz ano, postavi kandidata, prevede
+# v nem zkusebni video (test.sh), porovna verze balicku s poslednim vydanym a vyda ho jen pri rozdilu. Push do main
+# a rucni spusteni s force vydaji vzdy.
+# Tagy:
+# - <verze>-<revize>-<YYYYMMDD> - neprepisuje se, projekty pinuji tenhle
+# - <verze>-<revize> a <minor> - plovouci, vzdy posledni vydany
+# - candidate - posledni postaveny kandidat, i nevydany (label base.digest = nad cim se naposledy stavelo)
+# Verzi ffmpegu urcuje Alpine, bump = ALPINE_VERSION. Zmena, ktera muze rozbit volajici, = zvysit REVISION.
+#
+# Akce jsou pinovane na SHA commitu - workflow ma token s pravem push do organizace appsdevteam. Aktualizace navrhuje
+# Dependabot (.github/dependabot.yml).
+#
+# Potrebuje secrets DOCKERHUB_USERNAME a DOCKERHUB_TOKEN (access token s pravem push do appsdevteam/ffmpeg).
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, server.py, test.sh, .github/workflows/build.yml]
+  schedule:
+    # denne 05:00 UTC (po appsdevteam/php a nginx)
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Vydat i bez zmeny obsahu'
+        type: boolean
+        default: false
+
+# Kandidat je jeden tag - dva behy naraz by si ho prepsaly pod rukama
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ALPINE_VERSION: '3.25'
+  REVISION: 1
+  REPO: appsdevteam/ffmpeg
+  CANDIDATE: appsdevteam/ffmpeg:candidate
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - id: base
+        run: echo "digest=$(docker buildx imagetools inspect "alpine:$ALPINE_VERSION" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
+      - id: check
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          reason=
+          built=$(docker buildx imagetools inspect "$CANDIDATE" \
+            --format '{{index (index .Image "linux/amd64").Config.Labels "org.opencontainers.image.base.digest"}}' 2> /dev/null || true)
+          if [ "$built" != "${{ steps.base.outputs.digest }}" ]; then
+            reason="novy alpine:$ALPINE_VERSION (${{ steps.base.outputs.digest }})"
+          else
+            upgradable=$(docker run --rm --user 0 "$CANDIDATE" sh -c 'apk update -q && apk version -q -l "<"' | tr '\n' ' ')
+            [ -z "$upgradable" ] || reason="balicky k aktualizaci: $upgradable"
+          fi
+          if [ -n "$reason" ]; then
+            echo "build=1" >> "$GITHUB_OUTPUT"
+            echo "Build: $reason" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Bez zmeny - neni co aktualizovat" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - id: build
+        if: github.event_name != 'schedule' || steps.check.outputs.build == '1'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            ALPINE_VERSION=${{ env.ALPINE_VERSION }}
+          labels: |
+            org.opencontainers.image.base.name=alpine:${{ env.ALPINE_VERSION }}
+            org.opencontainers.image.base.digest=${{ steps.base.outputs.digest }}
+          # bez cache: build musi znovu stahnout balicky i base image
+          no-cache: true
+          pull: true
+          push: true
+          tags: ${{ env.CANDIDATE }}
+      - if: steps.build.outcome == 'success'
+        run: docker pull -q "$CANDIDATE" && ./test.sh "$CANDIDATE"
+      # Obsah = verze balicku. Datum buildu ani digest se nepocitaji.
+      - id: compare
+        if: steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          version=$(docker run --rm "$CANDIDATE" ffmpeg -version | sed -n '1s/^ffmpeg version \([0-9.]*\).*/\1/p')
+          [ -n "$version" ] || { echo "::error::verze ffmpegu nejde zjistit"; exit 1; }
+          image="$REPO:$version-$REVISION"
+          { echo "image=$image"; echo "minor=$(cut -d. -f1,2 <<< "$version")"; echo "tag=$image-$(date -u +%Y%m%d)"; } >> "$GITHUB_OUTPUT"
+          content() { docker pull -q "$1" > /dev/null; docker run --rm "$1" apk list -I 2> /dev/null | cut -d' ' -f1 | sort; }
+          content "$CANDIDATE" > candidate.txt
+          # Jen chybejici tag = prvni vydani; jinou chybu stazeni (vypadek, limit) nebrat jako zmenu
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            content "$image" > current.txt
+            diff current.txt candidate.txt > changes.txt || true
+          else
+            echo "zadny vydany image $image" > changes.txt
+          fi
+          if [ -s changes.txt ]; then
+            echo "publish=1" >> "$GITHUB_OUTPUT"
+            { echo "### Zmeny proti $image"; echo '```'; cat changes.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ github.event_name }}" = push ] || [ "${{ inputs.force }}" = true ]; then
+            echo "publish=1" >> "$GITHUB_OUTPUT"
+            echo "Obsah beze zmeny, vydano kvuli ${{ github.event_name }}" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Kandidat ma stejny obsah jako $image - nevydano" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      # Vydani = tagy na kandidata (stejny digest). Datovy tag se neprepisuje, druhe vydani v jeden den se preskoci.
+      - if: steps.compare.outputs.publish == '1'
+        env:
+          TAG: ${{ steps.compare.outputs.tag }}
+        run: |
+          if docker manifest inspect "$TAG" > /dev/null 2>&1; then
+            echo "::warning::$TAG uz existuje, datove tagy se neprepisuji - nevydano"
+            exit 0
+          fi
+          docker buildx imagetools create -t "$TAG" -t "${{ steps.compare.outputs.image }}" \
+            -t "$REPO:${{ steps.compare.outputs.minor }}" "$CANDIDATE"
+          echo "Vydano: $TAG" >> "$GITHUB_STEP_SUMMARY"
