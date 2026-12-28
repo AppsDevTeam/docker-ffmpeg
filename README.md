@@ -58,7 +58,7 @@ disk (vstup a výsledek), adresář musí být zapisovatelný pro uživatele kon
 
 ## Vydání
 
-Tagy `<verze ffmpegu>-<revize>-<YYYYMMDD>` (nepřepisuje se, projekty pinují tenhle), `<verze>-<revize>` a `<minor>`
+Tagy `<verze ffmpegu>-<revize>-<YYYYMMDD>` (nepřepisuje se, druhé vydání téhož dne má `-2`, projekty pinují tenhle), `<verze>-<revize>` a `<minor>`
 (plovoucí). Revize se zvyšuje při změně, která může rozbít volající.
 
 Verzi ffmpegu určuje Alpine (`ALPINE_VERSION` ve workflow). Denní běh (05:00 UTC) vydá nový image jen při změně
